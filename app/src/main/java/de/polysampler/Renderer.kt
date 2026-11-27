@@ -15,25 +15,53 @@ import kotlin.math.tanh
 
 const val BLOCK = 256
 
-class LayerSnap(
+const val SLOT_CHORD = 0
+const val SLOT_HOLD = 1
+const val SLOT_REST = 2
+
+data class LayerSnap(
     val steps: Int, val pattern: IntArray, val span: Int, val gain: Float, val pan: Float,
     val rate: Float, val sound: String, val choke: Boolean,
-    val filter: Float, val drive: Float, val crush: Float, val dSend: Float, val rSend: Float
+    val filter: Float, val drive: Float, val crush: Float, val dSend: Float, val rSend: Float,
+    val chorus: Float, val flanger: Float, val wobble: Float,
+    val kind: Int = KIND_SAMPLER,
+    val instr: Int = 0,
+    val slotType: IntArray = IntArray(0),
+    val chordNotes: Array<IntArray?> = emptyArray(),
+    val bass: Boolean = false,
+    val strum: Int = 0,
+    val humanize: Float = 0f
 )
 
-class MasterSnap(
+data class MasterSnap(
     val vol: Float, val filter: Float, val drive: Float, val comp: Float,
     val delayBeats: Float, val feedback: Float, val reverbSize: Float
 )
 
-class Snapshot(val layers: Array<LayerSnap>, val master: MasterSnap, val bpm: Float, val beats: Int)
+class Snapshot(val layers: Array<LayerSnap>, val master: MasterSnap, val bpm: Float, val beats: Int) {
+    /** Nur Spur [i] hörbar, ohne Master-Kompressor/-Drive – für Stems, die sich sauber summieren. */
+    fun stem(i: Int) = Snapshot(
+        layers.mapIndexed { k, l -> if (k == i) l else l.copy(gain = 0f) }.toTypedArray(),
+        master.copy(drive = 0f, comp = 0f), bpm, beats)
+}
 
 fun Song.snapshot(): Snapshot {
     val layers = tracks.map { t ->
+        var slotType = IntArray(0)
+        var notes: Array<IntArray?> = emptyArray()
+        if (t.isPiano) {
+            slotType = IntArray(t.chords.size) {
+                when (t.chords[it]) { Chords.HOLD -> SLOT_HOLD; Chords.REST -> SLOT_REST; else -> SLOT_CHORD }
+            }
+            notes = Chords.voice(t.chords, t.octave, t.bass)
+        }
         LayerSnap(
             t.steps, t.pattern.copyOf(), t.span, if (audible(t)) t.volume else 0f, t.pan,
             2f.pow(t.pitch / 12f) / t.rateDiv, t.soundId, t.choke,
-            t.filter, t.drive, t.crush, t.delaySend, t.reverbSend
+            t.filter, t.drive, t.crush, t.delaySend, t.reverbSend,
+            t.chorus, t.flanger, t.wobble,
+            t.kind, t.instrument, slotType, notes, t.bass,
+            (t.strumMs / 1000f * SR).toInt(), t.humanize
         )
     }.toTypedArray()
     val m = master
@@ -43,8 +71,8 @@ fun Song.snapshot(): Snapshot {
 }
 
 /**
- * Sequencer + Mixer + Effekte. Wird sowohl in Echtzeit (AudioEngine) als auch
- * offline (WAV-Export, Resampling) benutzt.
+ * Sequencer + Mixer + Effekte. Wird in Echtzeit (AudioEngine) und offline
+ * (WAV-/Stem-Export, Resampling) benutzt.
  */
 class Renderer {
     @Volatile var snap: Snapshot = Snapshot(emptyArray(),
@@ -62,7 +90,12 @@ class Renderer {
 
     private class Voice(val data: FloatArray, var pos: Double, val rate: Double, val gain: Float, var delay: Int, val track: Int) {
         var fadeAt = -1
+        var fadeLen = 96
         var fadeLeft = 96
+        fun release(at: Int, len: Int) {
+            if (fadeAt >= 0) return
+            fadeAt = at; fadeLen = len; fadeLeft = len
+        }
     }
 
     private val voices = ArrayList<Voice>()
@@ -70,6 +103,10 @@ class Renderer {
     private val lastKey = LongArray(MAX_TRACKS) { -1L }
 
     private val tb = Array(MAX_TRACKS) { FloatArray(BLOCK) }
+    private val wob = Array(MAX_TRACKS) { FloatArray(BLOCK) }
+    private val wobOn = BooleanArray(MAX_TRACKS)
+    private val wobPh = DoubleArray(MAX_TRACKS) { it * 0.13 }
+    private val flutPh = DoubleArray(MAX_TRACKS)
     private val pb = FloatArray(BLOCK)
     private val sendD = FloatArray(BLOCK)
     private val sendR = FloatArray(BLOCK)
@@ -77,6 +114,8 @@ class Renderer {
     private val mR = FloatArray(BLOCK)
     private val svf = Array(MAX_TRACKS) { Svf() }
     private val svfC = Array(MAX_TRACKS) { SvfCoef() }
+    private val chorus = Array(MAX_TRACKS) { Chorus() }
+    private val flanger = Array(MAX_TRACKS) { Flanger() }
     private val crushHold = FloatArray(MAX_TRACKS)
     private val crushCnt = IntArray(MAX_TRACKS)
     private val mSvfL = Svf()
@@ -91,6 +130,46 @@ class Renderer {
     fun preview(sound: String, gain: Float, rate: Float) {
         val d = SoundBank.get(sound) ?: return
         previews.add(Voice(d, 0.0, rate.toDouble(), gain, 0, -1))
+    }
+
+    /** Akkord zum Vorhören (versetzt angeschlagen). */
+    fun previewChord(instr: Int, notes: IntArray, strum: Int, bass: Boolean) {
+        var k = 0
+        for ((ni, n) in notes.withIndex()) {
+            val pr = PianoBank.get(instr, n) ?: continue
+            val isBass = bass && ni == 0
+            val v = Voice(pr.first, 0.0, pr.second.toDouble(), if (isBass) 0.32f else 0.24f, if (isBass) 0 else k * strum, -1)
+            if (!isBass) k++
+            v.release(SR * 2, SR / 3)
+            previews.add(v)
+        }
+    }
+
+    /** Deterministischer Zufall (-1..1): gleiche Werte in Master- und Stem-Renderings. */
+    private fun hrand(a: Long, b: Int, c: Int): Float {
+        var x = a * 0x9E3779B97F4A7C15uL.toLong() + b * 0x632BE59BD9B4E019L + c * 0x85EBCA77C2B2AE63uL.toLong()
+        x = x xor (x ushr 31); x *= 0x7FB5D329728EA185L; x = x xor (x ushr 27)
+        return ((x ushr 11).toDouble() / (1L shl 53).toDouble() * 2.0 - 1.0).toFloat()
+    }
+
+    private fun triggerPiano(li: Int, l: LayerSnap, idx: Int, f: Int, key: Long) {
+        val type = l.slotType.getOrElse(idx) { SLOT_REST }
+        if (type == SLOT_HOLD) return
+        for (o in voices) if (o.track == li) o.release(f, SR / 4)
+        if (type != SLOT_CHORD || l.gain <= 0f) return
+        val notes = l.chordNotes.getOrNull(idx) ?: return
+        var k = 0
+        val h = l.humanize
+        for ((ni, n) in notes.withIndex()) {
+            val pr = PianoBank.get(l.instr, n) ?: continue
+            val isBass = l.bass && ni == 0
+            var off = if (isBass) 0 else k * l.strum
+            if (!isBass) k++
+            off += (hrand(key, li, ni * 2) * h * 0.022f * SR).toInt()
+            val vel = (if (isBass) 0.36f else 0.26f) * (1f - h * 0.2f * (1f + hrand(key, li, ni * 2 + 1)))
+            voices.add(Voice(pr.first, 0.0, (pr.second * l.rate).toDouble(), vel, f + max(0, off), li))
+        }
+        lastHit[li] = System.nanoTime()
     }
 
     fun process(outL: FloatArray, outR: FloatArray, frames: Int) {
@@ -124,18 +203,16 @@ class Renderer {
                     val tp = ((cy % span) + ph) / span
                     val idx = (tp * l.steps).toInt().coerceIn(0, l.steps - 1)
                     val key = (cy / span) * 64 + idx
-                    if (key != lastKey[li]) {
-                        lastKey[li] = key
-                        val v = l.pattern[idx]
-                        if (v != STEP_OFF && l.gain > 0f) {
-                            val d = SoundBank.get(l.sound)
-                            if (d != null) {
-                                if (l.choke) for (o in voices) if (o.track == li && o.fadeAt < 0) o.fadeAt = f
-                                val vel = when (v) { STEP_ACCENT -> 1f; STEP_GHOST -> 0.3f; else -> 0.7f }
-                                voices.add(Voice(d, 0.0, l.rate.toDouble(), vel, f, li))
-                                lastHit[li] = System.nanoTime()
-                            }
-                        }
+                    if (key == lastKey[li]) continue
+                    lastKey[li] = key
+                    if (l.kind == KIND_PIANO) { triggerPiano(li, l, idx, f, key); continue }
+                    val v = l.pattern[idx]
+                    if (v != STEP_OFF && l.gain > 0f) {
+                        val d = SoundBank.get(l.sound) ?: continue
+                        if (l.choke) for (o in voices) if (o.track == li) o.release(f, 96)
+                        val vel = when (v) { STEP_ACCENT -> 1f; STEP_GHOST -> 0.3f; else -> 0.7f }
+                        voices.add(Voice(d, 0.0, l.rate.toDouble(), vel, f, li))
+                        lastHit[li] = System.nanoTime()
                     }
                 }
                 ph += inc
@@ -143,6 +220,21 @@ class Renderer {
             }
             phase = ph
             cycle = cy
+        }
+
+        // ---- Wobble (Band-Leiern) je Spur ----
+        for (li in 0 until n) {
+            val w = ls[li].wobble
+            wobOn[li] = w > 0.005f
+            if (!wobOn[li]) continue
+            val arr = wob[li]
+            var p1 = wobPh[li]; var p2 = flutPh[li]
+            for (f in 0 until frames) {
+                arr[f] = 1f + w * (0.011f * sin(2 * PI * p1).toFloat() + 0.0022f * sin(2 * PI * p2).toFloat())
+                p1 += 0.55 / SR; if (p1 >= 1) p1 -= 1
+                p2 += 6.3 / SR; if (p2 >= 1) p2 -= 1
+            }
+            wobPh[li] = p1; flutPh[li] = p2
         }
 
         // ---- Stimmen in Spur-Busse mischen ----
@@ -154,6 +246,12 @@ class Renderer {
                 v.track < n -> tb[v.track]
                 else -> { it.remove(); continue }
             }
+            if (v.delay >= frames) {
+                v.delay -= frames
+                if (v.fadeAt >= 0) v.fadeAt = max(0, v.fadeAt - frames)
+                continue
+            }
+            val wa = if (v.track in 0 until n && wobOn[v.track]) wob[v.track] else null
             val d = v.data
             val last = d.size - 1
             var f = v.delay
@@ -165,18 +263,18 @@ class Renderer {
                 if (i >= last) { dead = true; break }
                 var g = v.gain
                 if (v.fadeAt in 0..f) {
-                    g *= v.fadeLeft / 96f
+                    g *= v.fadeLeft.toFloat() / v.fadeLen
                     if (--v.fadeLeft <= 0) { dead = true; break }
                 }
                 val fr = (p - i).toFloat()
                 target[f] += (d[i] + (d[i + 1] - d[i]) * fr) * g
-                v.pos = p + v.rate
+                v.pos = p + (if (wa != null) v.rate * wa[f] else v.rate)
                 f++
             }
-            if (v.fadeAt >= 0) v.fadeAt = 0
+            if (v.fadeAt >= 0) v.fadeAt = if (v.fadeAt >= frames) v.fadeAt - frames else 0
             if (dead || v.pos.toInt() >= last) it.remove()
         }
-        while (voices.size > 96) voices.removeAt(0)
+        while (voices.size > 160) voices.removeAt(0)
 
         // ---- Spur-Effekte ----
         for (li in 0 until n) {
@@ -191,6 +289,10 @@ class Renderer {
             val cr = l.crush > 0.005f
             val holdN = 1 + (l.crush * l.crush * 24f).toInt()
             val q = 2f.pow(15f - l.crush * 12f)
+            val ch = l.chorus > 0.005f
+            val fg = l.flanger > 0.005f
+            val chFx = chorus[li]
+            val flFx = flanger[li]
             val a = (l.pan.coerceIn(-1f, 1f) + 1f) * (PI.toFloat() / 4f)
             val gl = cos(a) * 1.4142f
             val gr = sin(a) * 1.4142f
@@ -203,6 +305,8 @@ class Renderer {
                     crushCnt[li]--
                     x = crushHold[li]
                 }
+                if (ch) x = chFx.process(x, l.chorus)
+                if (fg) x = flFx.process(x, l.flanger)
                 x *= l.gain
                 val ax = abs(x)
                 if (ax > pk) pk = ax
@@ -248,6 +352,7 @@ class Renderer {
          */
         fun renderOffline(snap: Snapshot, cycles: Int, tailSec: Float, wrapTail: Boolean,
                           progress: ((Float) -> Unit)? = null): Pair<FloatArray, FloatArray> {
+            for (l in snap.layers) if (l.kind == KIND_PIANO && l.gain > 0f) PianoBank.ensure(l.instr)
             val r = Renderer()
             r.snap = snap
             r.playing = true
@@ -284,7 +389,7 @@ class Renderer {
 }
 
 object Wav {
-    /** Schreibt 16-Bit-Stereo-WAV mit 44,1 kHz. */
+    /** Schreibt 16-Bit-Stereo-WAV mit 44,1 kHz. Der Stream wird nicht geschlossen. */
     fun write(os: OutputStream, l: FloatArray, r: FloatArray) {
         val n = min(l.size, r.size)
         val dataLen = n * 4

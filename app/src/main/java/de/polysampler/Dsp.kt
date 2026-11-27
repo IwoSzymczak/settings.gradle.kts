@@ -168,6 +168,55 @@ object Tape {
     }
 }
 
+/** Modulierte Verzögerung mit linearer Interpolation (Basis für Chorus/Flanger). */
+private class ModLine(size: Int) {
+    private val buf = FloatArray(size)
+    private var w = 0
+    fun write(x: Float) { buf[w] = x; if (++w >= buf.size) w = 0 }
+    /** Liest [delay] Samples zurück (gebrochen). */
+    fun read(delay: Float): Float {
+        var p = w - 1 - delay
+        while (p < 0) p += buf.size
+        val i = p.toInt()
+        val j = if (i + 1 >= buf.size) 0 else i + 1
+        val fr = p - i
+        return buf[i] + (buf[j] - buf[i]) * fr
+    }
+    fun clear() = buf.fill(0f)
+}
+
+/** Chorus: zwei langsam modulierte Stimmen um ~18 ms. */
+class Chorus {
+    private val line = ModLine(4096)
+    private var ph1 = 0.0
+    private var ph2 = 0.37
+    fun process(x: Float, amount: Float): Float {
+        line.write(x)
+        ph1 += 0.62 / SR; if (ph1 >= 1) ph1 -= 1
+        ph2 += 0.97 / SR; if (ph2 >= 1) ph2 -= 1
+        val base = 0.018f * SR
+        val depth = 0.0045f * SR
+        val a = line.read(base + depth * kotlin.math.sin(2 * PI * ph1).toFloat())
+        val b = line.read(base * 1.3f + depth * kotlin.math.sin(2 * PI * ph2).toFloat())
+        return x * (1f - 0.35f * amount) + (a + b) * 0.45f * amount
+    }
+}
+
+/** Flanger: kurze, modulierte Verzögerung mit Rückkopplung. */
+class Flanger {
+    private val line = ModLine(1024)
+    private var ph = 0.0
+    private var fbSample = 0f
+    fun process(x: Float, amount: Float): Float {
+        ph += 0.18 / SR; if (ph >= 1) ph -= 1
+        val d = (0.0006f + 0.0042f * (0.5f + 0.5f * kotlin.math.sin(2 * PI * ph).toFloat())) * SR
+        val y = line.read(d)
+        line.write(x + y * 0.7f * amount)
+        fbSample = y
+        return (x + y * amount) / (1f + 0.5f * amount)
+    }
+}
+
 /** Einfacher Kompressor mit Auto-Makeup. */
 class Compressor(sr: Int) {
     private var env = 0f

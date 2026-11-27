@@ -15,6 +15,9 @@ const val STEP_ON = 1
 const val STEP_ACCENT = 2
 const val STEP_GHOST = 3
 
+const val KIND_SAMPLER = 0
+const val KIND_PIANO = 1
+
 val TRACK_COLORS = intArrayOf(
     0xFFFF5C5C.toInt(), 0xFFFFB443.toInt(), 0xFFF5E663.toInt(), 0xFF6BE38C.toInt(),
     0xFF4FD6E8.toInt(), 0xFF5C8DFF.toInt(), 0xFFB26BFF.toInt(), 0xFFFF6BD0.toInt()
@@ -50,6 +53,33 @@ class Track(var name: String, var soundId: String, steps: Int, var colorIdx: Int
     var crush = 0f           // 0..1
     var delaySend = 0f       // 0..1
     var reverbSend = 0f      // 0..1
+    var chorus = 0f          // 0..1
+    var flanger = 0f         // 0..1
+    var wobble = 0f          // 0..1 Band-Leiern
+
+    // Lofi-Piano (kind = KIND_PIANO)
+    var kind = KIND_SAMPLER
+    var instrument = PianoBank.FELT
+    var strumMs = 35f        // Versatz zwischen den Tönen
+    var humanize = 0.4f      // 0..1 Timing/Anschlag-Variation
+    var octave = 0           // -1..+1
+    var bass = true
+    /** Akkord-Codes je Position (Chords.code / Chords.REST / Chords.HOLD) */
+    val chords = ArrayList<Int>()
+
+    val isPiano get() = kind == KIND_PIANO
+
+    /** Akkordliste setzen: Schrittzahl und Pattern folgen automatisch. */
+    fun setChords(list: List<Int>) {
+        chords.clear(); chords.addAll(list.take(MAX_STEPS))
+        if (chords.isEmpty()) chords.add(Chords.REST)
+        syncChords()
+    }
+
+    fun syncChords() {
+        setSteps(chords.size)
+        for (j in 0 until steps) pattern[j] = if (chords[j] >= 0) STEP_ON else STEP_OFF
+    }
 
     var expanded = false
 
@@ -94,6 +124,10 @@ class Track(var name: String, var soundId: String, steps: Int, var colorIdx: Int
         put("pan", pan.toDouble()); put("filter", filter.toDouble()); put("drive", drive.toDouble())
         put("crush", crush.toDouble()); put("dsend", delaySend.toDouble()); put("rsend", reverbSend.toDouble())
         put("expanded", expanded)
+        put("chorus", chorus.toDouble()); put("flanger", flanger.toDouble()); put("wobble", wobble.toDouble())
+        put("kind", kind); put("instr", instrument); put("strum", strumMs.toDouble()); put("human", humanize.toDouble())
+        put("octave", octave); put("bass", bass)
+        put("chords", JSONArray().apply { chords.forEach { put(it) } })
         put("pattern", JSONArray().apply { for (j in 0 until steps) put(pattern[j]) })
     }
 
@@ -115,8 +149,20 @@ class Track(var name: String, var soundId: String, steps: Int, var colorIdx: Int
             t.delaySend = o.optDouble("dsend", 0.0).toFloat()
             t.reverbSend = o.optDouble("rsend", 0.0).toFloat()
             t.expanded = o.optBoolean("expanded", false)
+            t.chorus = o.optDouble("chorus", 0.0).toFloat()
+            t.flanger = o.optDouble("flanger", 0.0).toFloat()
+            t.wobble = o.optDouble("wobble", 0.0).toFloat()
+            t.kind = o.optInt("kind", KIND_SAMPLER)
+            t.instrument = o.optInt("instr", PianoBank.FELT)
+            t.strumMs = o.optDouble("strum", 35.0).toFloat()
+            t.humanize = o.optDouble("human", 0.4).toFloat()
+            t.octave = o.optInt("octave", 0)
+            t.bass = o.optBoolean("bass", true)
+            val ch = o.optJSONArray("chords")
+            if (ch != null) for (k in 0 until ch.length()) t.chords.add(ch.optInt(k, Chords.REST))
             val p = o.optJSONArray("pattern")
             if (p != null) for (j in 0 until minOf(p.length(), t.steps)) t.pattern[j] = p.optInt(j, 0)
+            if (t.isPiano) t.syncChords()
             return t
         }
     }
@@ -155,6 +201,8 @@ class Song {
     var beats = 4
     val tracks = ArrayList<Track>()
     var master = MasterFx()
+    var keyRoot = 0
+    var minor = false
 
     fun cycleSeconds(): Double = beats * 60.0 / bpm
 
@@ -178,6 +226,7 @@ class Song {
         put("bpm", bpm.toDouble()); put("beats", beats)
         put("tracks", JSONArray().apply { tracks.forEach { put(it.toJson()) } })
         put("master", master.toJson())
+        put("keyRoot", keyRoot); put("minor", minor)
     }
 
     fun fromJson(o: JSONObject) {
@@ -186,6 +235,8 @@ class Song {
         tracks.clear()
         master = MasterFx()
         master.fromJson(o.optJSONObject("master"))
+        keyRoot = o.optInt("keyRoot", 0).coerceIn(0, 11)
+        minor = o.optBoolean("minor", false)
         val arr = o.optJSONArray("tracks") ?: return
         for (i in 0 until minOf(arr.length(), MAX_TRACKS)) tracks.add(Track.fromJson(arr.getJSONObject(i)))
     }
@@ -197,6 +248,20 @@ class Song {
 }
 
 object Presets {
+    /** Neue Lofi-Piano-Spur mit einer Akkordfolge in der Tonart des Songs. */
+    fun piano(s: Song, colorIdx: Int, prog: Int = 0): Track {
+        val dia = Chords.diatonic(s.keyRoot, s.minor)
+        val progs = if (s.minor) Chords.MINOR_PROGS else Chords.MAJOR_PROGS
+        val p = progs[prog.coerceIn(0, progs.size - 1)]
+        return Track("Lofi Piano", "piano", 4, colorIdx).apply {
+            kind = KIND_PIANO
+            setChords(p.degrees.map { dia[it] })
+            setSpan(chords.size)
+            volume = 0.8f; filter = -0.35f; chorus = 0.25f; wobble = 0.45f; reverbSend = 0.3f
+            expanded = true
+        }
+    }
+
     fun default(s: Song) {
         s.bpm = 96f; s.beats = 4; s.tracks.clear(); s.master = MasterFx()
         s.tracks.add(Track("Kick", "kick", 4, 0).apply {
@@ -212,5 +277,6 @@ object Presets {
         s.tracks.add(Track("Cowbell", "cowbell", 5, 6).apply {
             euclid(3); volume = 0.45f; pan = -0.35f; delaySend = 0.3f
         })
+        s.tracks.add(piano(s, 2).apply { expanded = false })
     }
 }

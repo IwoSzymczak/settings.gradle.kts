@@ -59,7 +59,7 @@ class MainActivity : Activity() {
     private val saveRunnable = Runnable { Storage.save(this, song) }
     private val taps = ArrayList<Long>()
     private var pendingTrack = -1
-    private var pendingExportSeamless = true
+    private var pendingExportMode = 0
 
     private val meterTick = object : Runnable {
         override fun run() {
@@ -91,6 +91,7 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         SoundBank.initBuiltins()
+        PianoBank.warmUp()
         Storage.load(this, song)
         projectName = Storage.projectName(this)
         if (song.tracks.isEmpty()) Presets.default(song)
@@ -342,13 +343,17 @@ class MainActivity : Activity() {
             setOnClickListener { toggle() }
             setOnLongClickListener { rename(i); true }
         }, lp(0, WRAP, 1f))
-        a.addView(btn("♪ " + SoundBank.name(t.soundId)) { pickSound(i) }.apply {
+        if (t.isPiano) a.addView(btn("🎹 " + PianoBank.NAMES[t.instrument]) {
+            t.instrument = 1 - t.instrument; selected = i; changed(); previewTrack(t)
+        }.apply { ellipsize = TextUtils.TruncateAt.END; maxWidth = dp(124); textSize = 13f })
+        else a.addView(btn("♪ " + SoundBank.name(t.soundId)) { pickSound(i) }.apply {
             ellipsize = TextUtils.TruncateAt.END; maxWidth = dp(112); textSize = 13f
         })
         a.addView(btn("M", if (t.muted) RED else BTN) { t.muted = !t.muted; changed() }, lp(ml = 4))
         a.addView(btn("S", if (t.solo) GOLD else BTN) { t.solo = !t.solo; changed() }, lp(ml = 4))
         card.addView(a, lp(MATCH))
         if (!t.expanded) return card
+        if (t.isPiano) { pianoRows(i, t, card); return card }
 
         // Schritte & Treffer
         val b = hrow()
@@ -482,7 +487,14 @@ class MainActivity : Activity() {
             knob("Crush", 0f, 1f, t.crush, 0f, color, Fmt::pct) { t.crush = it }
         ), lp(MATCH))
         box.addView(knobRow(
-            knob("Delay", 0f, 1f, t.delaySend, 0f, color, Fmt::pct) { t.delaySend = it },
+            knob("Chorus", 0f, 1f, t.chorus, 0f, color, Fmt::pct) { t.chorus = it },
+            knob("Flanger", 0f, 1f, t.flanger, 0f, color, Fmt::pct) { t.flanger = it }
+        ), lp(MATCH))
+        box.addView(knobRow(
+            knob("Wobble", 0f, 1f, t.wobble, 0f, color, Fmt::pct) { t.wobble = it },
+            knob("Delay", 0f, 1f, t.delaySend, 0f, color, Fmt::pct) { t.delaySend = it }
+        ), lp(MATCH))
+        box.addView(knobRow(
             knob("Hall", 0f, 1f, t.reverbSend, 0f, color, Fmt::pct) { t.reverbSend = it }
         ), lp(MATCH))
         val db = label(FaderView.dbText(t.volume), 12f, Color.WHITE).apply { gravity = Gravity.CENTER }
@@ -552,10 +564,23 @@ class MainActivity : Activity() {
         beatsText.text = "${song.beats} Schläge"
     }
 
-    private fun previewTrack(t: Track) = engine.preview(t.soundId, t.volume * 0.8f, 2f.pow(t.pitch / 12f) / t.rateDiv)
+    private fun previewTrack(t: Track) {
+        if (t.isPiano) {
+            val c = t.chords.firstOrNull { it >= 0 } ?: return
+            previewChord(t, c)
+        } else engine.preview(t.soundId, t.volume * 0.8f, 2f.pow(t.pitch / 12f) / t.rateDiv)
+    }
+
+    private fun previewChord(t: Track, code: Int) {
+        if (code < 0) return
+        val notes = Chords.voice(listOf(code), t.octave, t.bass)[0] ?: return
+        if (!PianoBank.isReady(t.instrument)) { toast("Piano wird noch vorbereitet …"); return }
+        engine.r.previewChord(t.instrument, notes, (t.strumMs / 1000f * SR).toInt(), t.bass)
+    }
 
     fun onStepTap(ti: Int, j: Int, long: Boolean) {
         val t = song.tracks.getOrNull(ti) ?: return
+        if (t.isPiano) { selected = ti; chordPicker(ti, j); return }
         t.pattern[j] = if (long) {
             when (t.pattern[j]) { STEP_ACCENT -> STEP_GHOST; STEP_GHOST -> STEP_ON; else -> STEP_ACCENT }
         } else {
@@ -606,6 +631,16 @@ class MainActivity : Activity() {
 
     private fun addTrack() {
         if (song.tracks.size >= MAX_TRACKS) { toast("Maximal $MAX_TRACKS Spuren – resample und lösche Quellspuren"); return }
+        dialog().setTitle("Neue Spur").setItems(arrayOf("Sampler-Spur (Rhythmus)", "Lofi-Piano (Akkordfolge)")) { _, w ->
+            if (w == 0) addSamplerTrack() else {
+                song.tracks.add(Presets.piano(song, freeColor()))
+                selected = song.tracks.size - 1
+                changed()
+            }
+        }.show()
+    }
+
+    private fun addSamplerTrack() {
         val snd = SoundBank.builtIns[(song.tracks.size * 3) % SoundBank.builtIns.size].first
         val t = Track(SoundBank.name(snd), snd, 6, freeColor()).apply { pattern[0] = STEP_ON; expanded = true }
         song.tracks.add(t)
@@ -808,26 +843,29 @@ class MainActivity : Activity() {
         if (song.tracks.none { song.audible(it) }) { toast("Keine hörbare Spur"); return }
         val loop = song.loopCycles()
         val sec = loop * song.cycleSeconds()
+        val stems = song.tracks.count { song.audible(it) }
         val items = arrayOf(
-            "Nahtloser Loop (%.1f s) – für die DAW".format(sec),
-            "Loop + Ausklang (%.1f s)".format(sec + 6)
+            "Master: nahtloser Loop (%.1f s) – für die DAW".format(sec),
+            "Master: Loop + Ausklang (%.1f s)".format(sec + 6),
+            "Stems: $stems Spuren einzeln + Master (ZIP, nahtlos)"
         )
-        dialog().setTitle("Master als WAV exportieren").setItems(items) { _, w ->
-            pendingExportSeamless = w == 0
-            val base = Projects.safeName(projectName ?: "PolySampler").replace(' ', '_')
+        dialog().setTitle("Exportieren").setItems(items) { _, w ->
+            pendingExportMode = w
+            val base = Projects.safeName(projectName ?: "PolySampler").replace(' ', '_') + "_${song.bpm.roundToInt()}bpm"
             @Suppress("DEPRECATION")
             startActivityForResult(Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                 addCategory(Intent.CATEGORY_OPENABLE)
-                type = "audio/wav"
-                putExtra(Intent.EXTRA_TITLE, "${base}_${song.bpm.roundToInt()}bpm.wav")
+                type = if (w == 2) "application/zip" else "audio/wav"
+                putExtra(Intent.EXTRA_TITLE, if (w == 2) "${base}_stems.zip" else "$base.wav")
             }, REQ_EXPORT)
         }.show()
     }
 
     private fun runExport(uri: android.net.Uri) {
+        if (pendingExportMode == 2) { runStemExport(uri); return }
         val loop = song.loopCycles()
         val snap = song.snapshot()
-        val seamless = pendingExportSeamless
+        val seamless = pendingExportMode == 0
         val status = label("Exportiere … 0 %", 15f, Color.WHITE).apply { setPadding(dp(24), dp(16), dp(24), dp(16)) }
         val dlg = dialog().setTitle("WAV-Export").setView(status).setCancelable(false).show()
         Thread {
@@ -842,6 +880,236 @@ class MainActivity : Activity() {
                 runOnUiThread { dlg.dismiss(); toast("Export fehlgeschlagen: ${e.message ?: e.javaClass.simpleName}") }
             }
         }.start()
+    }
+
+    private fun runStemExport(uri: android.net.Uri) {
+        val loop = song.loopCycles()
+        val snap = song.snapshot()
+        val parts = song.tracks.withIndex().filter { song.audible(it.value) }
+            .map { (i, t) -> i to "%02d_%s.wav".format(i + 1, Projects.safeName(t.name).replace(' ', '_')) }
+        val status = label("Exportiere Stems …", 15f, Color.WHITE).apply { setPadding(dp(24), dp(16), dp(24), dp(16)) }
+        val dlg = dialog().setTitle("Stem-Export").setView(status).setCancelable(false).show()
+        Thread {
+            try {
+                val os = contentResolver.openOutputStream(uri) ?: throw IllegalStateException("Datei nicht beschreibbar")
+                java.util.zip.ZipOutputStream(os).use { zip ->
+                    val jobs = listOf(-1 to "00_Master.wav") + parts
+                    for ((k, job) in jobs.withIndex()) {
+                        val (idx, name) = job
+                        val s = if (idx < 0) snap else snap.stem(idx)
+                        val (l, r) = Renderer.renderOffline(s, loop, 8f, true) { p ->
+                            runOnUiThread { status.text = "Stem ${k + 1}/${jobs.size}: $name\n${(p * 100).roundToInt()} %" }
+                        }
+                        zip.putNextEntry(java.util.zip.ZipEntry(name))
+                        Wav.write(zip, l, r)
+                        zip.closeEntry()
+                    }
+                }
+                runOnUiThread { dlg.dismiss(); toast("${parts.size} Stems + Master exportiert") }
+            } catch (e: Throwable) {
+                runOnUiThread { dlg.dismiss(); toast("Export fehlgeschlagen: ${e.message ?: e.javaClass.simpleName}") }
+            }
+        }.start()
+    }
+
+    // ---------- Lofi-Piano: Akkordfolgen ----------
+
+    private fun pianoRows(i: Int, t: Track, card: LinearLayout) {
+        val color = colorOf(t)
+
+        val k = hrow()
+        k.addView(label("Tonart"))
+        k.addView(btn(Chords.keyName(song.keyRoot, song.minor) + " ▾") { keyDialog() })
+        k.addView(spacer(), lp(0, 1, 1f))
+        k.addView(btn("Vorlage …") { progressionDialog(i) })
+        card.addView(k, lp(MATCH, mt = 6))
+
+        // Akkord-Chips
+        val hs = HorizontalScrollView(this)
+        val row = hrow()
+        t.chords.forEachIndexed { j, c ->
+            row.addView(btn(Chords.name(c), if (c >= 0) (color and 0x00FFFFFF) or 0x66000000 else BTN) {
+                selected = i; chordPicker(i, j)
+            }.apply { minWidth = dp(52) }, lp(ml = if (j == 0) 0 else 4))
+        }
+        if (t.chords.size < MAX_STEPS) row.addView(btn("＋", ACCENT) { selected = i; chordPicker(i, t.chords.size) }, lp(ml = 6))
+        hs.addView(row)
+        card.addView(hs, lp(MATCH, mt = 6))
+
+        val o = hrow()
+        o.addView(label("Oktave"))
+        o.addView(btn("−") { t.octave = (t.octave - 1).coerceAtLeast(-1); changed() })
+        o.addView(value(if (t.octave > 0) "+${t.octave}" else "${t.octave}"))
+        o.addView(btn("+") { t.octave = (t.octave + 1).coerceAtMost(1); changed() })
+        o.addView(spacer(), lp(0, 1, 1f))
+        o.addView(btn(if (t.bass) "Bass an" else "Bass aus", if (t.bass) ACCENT else BTN) { t.bass = !t.bass; changed() })
+        card.addView(o, lp(MATCH, mt = 6))
+
+        val s = hrow()
+        s.addView(label("Länge"))
+        s.addView(btn("−") { t.setSpan(t.span - 1); changed() })
+        s.addView(value("${t.span}×", 34))
+        s.addView(btn("+") { t.setSpan(t.span + 1); changed() })
+        s.addView(spacer(), lp(0, 1, 1f))
+        s.addView(label(if (t.span == t.chords.size) "1 Akkord / Zyklus" else "%.2g Zykl./Akkord".format(t.span.toFloat() / t.chords.size), 11f))
+        card.addView(s, lp(MATCH, mt = 6))
+
+        val st = hrow()
+        val stLabel = label("Versatz ${t.strumMs.roundToInt()} ms")
+        st.addView(stLabel, lp(w = dp(110)))
+        st.addView(seek(color, 150, t.strumMs.roundToInt(), { p ->
+            t.strumMs = p.toFloat(); stLabel.text = "Versatz $p ms"; pushToEngine(); markDirty()
+        }, { if (!engine.playing) previewTrack(t) }), lp(0, WRAP, 1f))
+        card.addView(st, lp(MATCH, mt = 4))
+
+        val hu = hrow()
+        val huLabel = label("Humanize ${(t.humanize * 100).roundToInt()}%")
+        hu.addView(huLabel, lp(w = dp(110)))
+        hu.addView(seek(color, 100, (t.humanize * 100).roundToInt(), { p ->
+            t.humanize = p / 100f; huLabel.text = "Humanize $p%"; pushToEngine(); markDirty()
+        }, {}), lp(0, WRAP, 1f))
+        card.addView(hu, lp(MATCH))
+
+        val d = hrow()
+        val volLabel = label("Lautst. " + FaderView.dbText(t.volume))
+        d.addView(volLabel, lp(w = dp(110)))
+        d.addView(seek(color, 125, (t.volume * 100).roundToInt(), { p ->
+            t.volume = p / 100f; volLabel.text = "Lautst. " + FaderView.dbText(t.volume); pushToEngine(); markDirty()
+        }, {}), lp(0, WRAP, 1f))
+        card.addView(d, lp(MATCH))
+
+        val f = hrow()
+        f.addView(btn("Leeren") { t.setChords(listOf(Chords.REST)); changed() })
+        f.addView(spacer(), lp(0, 1, 1f))
+        f.addView(btn("Umbenennen") { rename(i) })
+        f.addView(btn("Löschen", RED) { removeTrack(i) }, lp(ml = 6))
+        card.addView(f, lp(MATCH, mt = 6))
+    }
+
+    private fun gridButtons(labels: List<String>, cols: Int, onClick: (Int) -> Unit): Pair<View, List<TextView>> {
+        val box = vcol()
+        val views = ArrayList<TextView>()
+        var row: LinearLayout? = null
+        labels.forEachIndexed { idx, s ->
+            if (idx % cols == 0) { val r = hrow(); row = r; box.addView(r, lp(MATCH, mt = if (idx == 0) 0 else 4)) }
+            val b = btn(s) { onClick(idx) }.apply { textSize = 13f; setPadding(dp(2), dp(7), dp(2), dp(7)); maxLines = 2 }
+            views.add(b)
+            row?.addView(b, lp(0, WRAP, 1f, ml = if (idx % cols == 0) 0 else 4))
+        }
+        val rest = (cols - labels.size % cols) % cols
+        repeat(rest) { row?.addView(spacer(), lp(0, 1, 1f, ml = 4)) }
+        return box to views
+    }
+
+    /** Akkord für Position [j] wählen (j == Anzahl → anhängen). */
+    private fun chordPicker(ti: Int, j: Int) {
+        val t = song.tracks.getOrNull(ti) ?: return
+        val isNew = j >= t.chords.size
+        var cur = if (isNew) Chords.diatonic(song.keyRoot, song.minor)[0] else t.chords[j]
+        var rich = true
+
+        val title = label("", 22f, Color.WHITE).apply { gravity = Gravity.CENTER; typeface = Typeface.DEFAULT_BOLD }
+        val box = vcol().apply { setPadding(dp(16), dp(6), dp(16), 0) }
+        box.addView(title, lp(MATCH))
+
+        val roman = if (song.minor) Chords.MINOR_ROMAN else Chords.MAJOR_ROMAN
+        var dia = Chords.diatonic(song.keyRoot, song.minor, rich)
+        lateinit var diaViews: List<TextView>
+        lateinit var rootViews: List<TextView>
+        lateinit var qualViews: List<TextView>
+        fun refresh() {
+            title.text = Chords.name(cur)
+            diaViews.forEachIndexed { k, v ->
+                v.text = roman[k] + "\n" + Chords.name(dia[k])
+                setBtnColor(v, if (dia[k] == cur) ACCENT else BTN)
+            }
+            rootViews.forEachIndexed { k, v -> setBtnColor(v, if (cur >= 0 && Chords.root(cur) == k) ACCENT else BTN) }
+            qualViews.forEachIndexed { k, v -> setBtnColor(v, if (cur >= 0 && Chords.qual(cur) == k) ACCENT else BTN) }
+        }
+        fun pick(c: Int) { cur = c; refresh(); previewChord(t, c) }
+
+        box.addView(label("Akkorde in ${Chords.keyName(song.keyRoot, song.minor)}", 12f), lp(MATCH, mt = 8))
+        val (dg, dv) = gridButtons(List(7) { "" }, 4) { k -> pick(dia[k]) }
+        diaViews = dv
+        box.addView(dg, lp(MATCH, mt = 4))
+        box.addView(chips(arrayOf("mit 9/13 (lofi)", "Septakkorde"), 0) { k ->
+            rich = k == 0; dia = Chords.diatonic(song.keyRoot, song.minor, rich); refresh()
+        }, lp(MATCH, mt = 4))
+
+        box.addView(label("Frei wählen: Grundton", 12f), lp(MATCH, mt = 10))
+        val (rg, rv) = gridButtons(Chords.NOTE_NAMES.toList(), 6) { k ->
+            pick(Chords.code(k, if (cur >= 0) Chords.qual(cur) else 0))
+        }
+        rootViews = rv
+        box.addView(rg, lp(MATCH, mt = 4))
+        box.addView(label("Akkordtyp", 12f), lp(MATCH, mt = 8))
+        val (qg, qv) = gridButtons(Chords.QUALITIES.map { it.label.ifEmpty { "Dur" } }, 6) { k ->
+            pick(Chords.code(if (cur >= 0) Chords.root(cur) else song.keyRoot, k))
+        }
+        qualViews = qv
+        box.addView(qg, lp(MATCH, mt = 4))
+        val sp = hrow()
+        sp.addView(btn("— Halten") { cur = Chords.HOLD; refresh() }, lp(0, WRAP, 1f))
+        sp.addView(btn("· Pause") { cur = Chords.REST; refresh() }, lp(0, WRAP, 1f, ml = 4))
+        box.addView(sp, lp(MATCH, mt = 10))
+        refresh()
+
+        val sv = ScrollView(this).apply { addView(box) }
+        val b = dialog().setTitle(if (isNew) "Akkord hinzufügen" else "Akkord ${j + 1} ändern").setView(sv)
+            .setPositiveButton("Übernehmen") { _, _ ->
+                val list = ArrayList(t.chords)
+                if (isNew) list.add(cur) else list[j] = cur
+                val wasOnePerCycle = t.span == t.chords.size
+                t.setChords(list)
+                if (wasOnePerCycle) t.setSpan(t.chords.size)
+                changed()
+            }
+            .setNegativeButton("Abbrechen", null)
+        if (!isNew && t.chords.size > 1) b.setNeutralButton("Entfernen") { _, _ ->
+            val list = ArrayList(t.chords); list.removeAt(j)
+            val wasOnePerCycle = t.span == t.chords.size
+            t.setChords(list)
+            if (wasOnePerCycle) t.setSpan(t.chords.size)
+            changed()
+        }
+        b.show()
+    }
+
+    private fun progressionDialog(i: Int) {
+        val t = song.tracks.getOrNull(i) ?: return
+        val progs = if (song.minor) Chords.MINOR_PROGS else Chords.MAJOR_PROGS
+        val dia = Chords.diatonic(song.keyRoot, song.minor)
+        val items = progs.map { p -> p.name + "\n" + p.degrees.joinToString("  ") { Chords.name(dia[it]) } }
+        dialog().setTitle("Akkordfolge in ${Chords.keyName(song.keyRoot, song.minor)}").setItems(items.toTypedArray()) { _, w ->
+            t.setChords(progs[w].degrees.map { dia[it] })
+            t.setSpan(t.chords.size)
+            changed()
+            if (!engine.playing) previewTrack(t)
+        }.show()
+    }
+
+    private fun keyDialog() {
+        var root = song.keyRoot
+        var minor = song.minor
+        val box = vcol().apply { setPadding(dp(16), dp(8), dp(16), 0) }
+        lateinit var rv: List<TextView>
+        val (rg, views) = gridButtons(Chords.NOTE_NAMES.toList(), 6) { k ->
+            root = k; rv.forEachIndexed { idx, v -> setBtnColor(v, if (idx == root) ACCENT else BTN) }
+        }
+        rv = views
+        rv.forEachIndexed { idx, v -> setBtnColor(v, if (idx == root) ACCENT else BTN) }
+        box.addView(rg, lp(MATCH))
+        box.addView(chips(arrayOf("Dur", "Moll"), if (minor) 1 else 0) { minor = it == 1 }, lp(MATCH, mt = 8))
+        box.addView(label("„Akkorde mitnehmen“ transponiert alle Piano-Spuren in die neue Tonart.", 12f).apply { maxLines = 3 }, lp(MATCH, mt = 8))
+        dialog().setTitle("Tonart").setView(box)
+            .setPositiveButton("Akkorde mitnehmen") { _, _ ->
+                val delta = root - song.keyRoot
+                for (tr in song.tracks) if (tr.isPiano) tr.setChords(tr.chords.map { c -> if (c >= 0) Chords.code(Chords.root(c) + delta, Chords.qual(c)) else c })
+                song.keyRoot = root; song.minor = minor; changed()
+            }
+            .setNeutralButton("Nur Tonart") { _, _ -> song.keyRoot = root; song.minor = minor; changed() }
+            .setNegativeButton("Abbrechen", null)
+            .show()
     }
 
     // ---------- Sampler: Sounds wählen, importieren, aufnehmen ----------

@@ -30,6 +30,7 @@ class CircleView(private val act: MainActivity) : View(act) {
     }
     private val pSub = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF9A9AAA.toInt(); textAlign = Paint.Align.CENTER }
     private val arcRect = RectF()
+    private val pLabel = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER; typeface = Typeface.DEFAULT_BOLD }
 
     private val gestures = GestureDetector(act, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent): Boolean = true
@@ -153,7 +154,31 @@ class CircleView(private val act: MainActivity) : View(act) {
                 val x = cx + r * cos(a).toFloat()
                 val y = cy + r * sin(a).toFloat()
                 val v = t.pattern[j]
-                if (v == STEP_OFF) {
+                if (t.isPiano) {
+                    val code = t.chords.getOrElse(j) { Chords.REST }
+                    when {
+                        code >= 0 -> {
+                            var rr = dr * 0.9f
+                            if (j == cur && flash) rr *= 1.3f
+                            pFill.color = alpha(col, 255f * am)
+                            canvas.drawCircle(x, y, rr, pFill)
+                        }
+                        code == Chords.HOLD -> {
+                            pFill.color = alpha(col, 150f * am)
+                            canvas.drawCircle(x, y, dr * 0.35f, pFill)
+                        }
+                        else -> {
+                            pStroke.color = alpha(col, 120f * am); pStroke.strokeWidth = 1.5f * d
+                            canvas.drawCircle(x, y, dr * 0.5f, pStroke)
+                        }
+                    }
+                    if (sel && code >= 0) {
+                        val lr = r + dr + 10 * d
+                        pLabel.textSize = 11 * d
+                        pLabel.color = alpha(col, 255f * am)
+                        canvas.drawText(Chords.name(code), cx + lr * cos(a).toFloat(), cy + lr * sin(a).toFloat() + 4 * d, pLabel)
+                    }
+                } else if (v == STEP_OFF) {
                     pStroke.color = alpha(col, 120f * am); pStroke.strokeWidth = 1.5f * d
                     canvas.drawCircle(x, y, dr * 0.5f, pStroke)
                 } else {
