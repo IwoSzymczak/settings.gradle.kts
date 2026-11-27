@@ -3,12 +3,14 @@ package de.polysampler
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.view.GestureDetector
 import android.view.MotionEvent
 import android.view.View
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -16,7 +18,8 @@ import kotlin.math.sin
 
 /**
  * Konzentrische Ringe: jede Spur ist eine Ebene (ein Ring) mit eigener Schrittzahl.
- * Ein Zeiger läuft einmal pro Zyklus herum; alle Ringe teilen sich denselben Umlauf.
+ * Der Zeiger läuft einmal pro Zyklus herum. Ringe mit Länge > 1 Zyklus zeigen
+ * ihren Fortschritt zusätzlich als Bogen.
  */
 class CircleView(private val act: MainActivity) : View(act) {
     private val d = resources.displayMetrics.density
@@ -26,6 +29,7 @@ class CircleView(private val act: MainActivity) : View(act) {
         color = Color.WHITE; textAlign = Paint.Align.CENTER; typeface = Typeface.DEFAULT_BOLD
     }
     private val pSub = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = 0xFF9A9AAA.toInt(); textAlign = Paint.Align.CENTER }
+    private val arcRect = RectF()
 
     private val gestures = GestureDetector(act, object : GestureDetector.SimpleOnGestureListener() {
         override fun onDown(e: MotionEvent): Boolean = true
@@ -73,9 +77,7 @@ class CircleView(private val act: MainActivity) : View(act) {
             val tol = max(dr * 1.6f, 16 * d)
             for (j in 0 until t.steps) {
                 val a = angle(j, t.steps)
-                val dx = cx + r * cos(a).toFloat() - x
-                val dy = cy + r * sin(a).toFloat() - y
-                val dist = hypot(dx, dy)
+                val dist = hypot(cx + r * cos(a).toFloat() - x, cy + r * sin(a).toFloat() - y)
                 if (dist < tol && dist < bestD) { bestD = dist; best = i to j }
             }
         }
@@ -97,18 +99,12 @@ class CircleView(private val act: MainActivity) : View(act) {
         val cx = width / 2f; val cy = height / 2f
         val engine = act.engine
         val playing = engine.playing
-        // Anzeige um die Ausgabelatenz verzögern, damit Bild und Ton zusammenpassen
-        var ph = 0.0
-        if (playing) {
-            val cycleSec = act.song.beats * 60.0 / act.song.bpm
-            ph = engine.phase - engine.latencySec / cycleSec
-            ph -= kotlin.math.floor(ph)
-        }
+        val pos = if (playing) engine.position(act.song.cycleSeconds()) else 0.0
+        val ph = pos - floor(pos)
         val now = System.nanoTime()
         val tracks = act.song.tracks
         val n = tracks.size
         val outer = outerR()
-        val anySolo = tracks.any { it.solo }
 
         // Schlag-Markierungen außen
         pStroke.color = 0x66FFFFFF; pStroke.strokeWidth = 2 * d
@@ -128,17 +124,30 @@ class CircleView(private val act: MainActivity) : View(act) {
 
         for ((i, t) in tracks.withIndex()) {
             val col = TRACK_COLORS[t.colorIdx % TRACK_COLORS.size]
-            val audible = !t.muted && (!anySolo || t.solo)
-            val am = if (audible) 1f else 0.3f
+            val am = if (act.song.audible(t)) 1f else 0.3f
             val r = ringR(i, n)
             val sel = i == act.selected
             pStroke.color = alpha(col, (if (sel) 150f else 55f) * am)
             pStroke.strokeWidth = (if (sel) 2.5f else 1.5f) * d
             canvas.drawCircle(cx, cy, r, pStroke)
 
+            val span = max(1, t.span)
+            val tp = if (playing) ((pos % span) / span) else 0.0
+            // Fortschritt langer Ringe (mehrere Zyklen) als Bogen
+            if (span > 1) {
+                pStroke.color = alpha(col, 200f * am)
+                pStroke.strokeWidth = 3.5f * d
+                arcRect.set(cx - r, cy - r, cx + r, cy + r)
+                canvas.drawArc(arcRect, -90f, (tp * 360).toFloat(), false, pStroke)
+                pSub.textSize = 10 * d
+                pSub.color = alpha(col, 230f * am)
+                canvas.drawText("×$span", cx + r * 0.22f + 10 * d, cy - r + 12 * d, pSub)
+                pSub.color = 0xFF9A9AAA.toInt()
+            }
+
             val dr = dotR(r, t.steps, n)
-            val cur = if (playing) (ph * t.steps).toInt().coerceIn(0, t.steps - 1) else -1
-            val flash = playing && i < MAX_TRACKS && now - engine.lastHit[i] < 140_000_000L
+            val cur = if (playing) (tp * t.steps).toInt().coerceIn(0, t.steps - 1) else -1
+            val flash = playing && i < MAX_TRACKS && now - engine.r.lastHit[i] < 140_000_000L
             for (j in 0 until t.steps) {
                 val a = angle(j, t.steps)
                 val x = cx + r * cos(a).toFloat()
@@ -164,12 +173,17 @@ class CircleView(private val act: MainActivity) : View(act) {
             }
         }
 
-        // Mitte: Tempo
+        // Mitte: Tempo + Position im Gesamt-Loop
         val inner = if (n <= 1) outer * 0.5f else innerR()
         pText.textSize = minOf(26 * d, inner * 0.45f)
         canvas.drawText("${act.song.bpm.roundToInt()}", cx, cy + pText.textSize * 0.2f, pText)
         pSub.textSize = minOf(11 * d, inner * 0.2f)
-        canvas.drawText("BPM · ${act.song.beats} Schl.", cx, cy + pText.textSize * 0.2f + pSub.textSize * 1.5f, pSub)
+        val loop = act.song.loopCycles()
+        val sub = if (loop > 1) {
+            val c = if (playing) (floor(pos).toLong() % loop) + 1 else 1
+            "BPM · Zyklus $c/$loop"
+        } else "BPM · ${act.song.beats} Schl."
+        canvas.drawText(sub, cx, cy + pText.textSize * 0.2f + pSub.textSize * 1.5f, pSub)
 
         if (playing) postInvalidateOnAnimation()
     }

@@ -48,7 +48,9 @@ object SoundBank {
     fun rename(id: String, n: String) { names[id] = n }
 
     fun addUser(ctx: Context, name: String, pcm: FloatArray): String {
-        val file = "u" + System.currentTimeMillis() + ".pcm"
+        var stamp = System.currentTimeMillis()
+        while (File(ctx.filesDir, "u$stamp.pcm").exists()) stamp++
+        val file = "u$stamp.pcm"
         writePcm(File(ctx.filesDir, file), pcm)
         val id = "file:$file"
         data[id] = pcm; names[id] = name; userIds.add(id)

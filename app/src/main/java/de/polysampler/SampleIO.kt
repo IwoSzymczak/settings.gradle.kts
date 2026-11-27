@@ -228,6 +228,13 @@ class Recorder {
 object Storage {
     private const val PREFS = "polysampler"
 
+    fun projectName(ctx: Context): String? =
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString("project", null)
+
+    fun setProjectName(ctx: Context, name: String?) {
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString("project", name).apply()
+    }
+
     fun save(ctx: Context, song: Song) {
         val o = song.toJson()
         o.put("samples", JSONArray().apply {
